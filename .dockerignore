@@ -1,0 +1,24 @@
+# Tout ce dont l'image n'a pas besoin, et surtout les secrets.
+.git
+.gitignore
+.gitattributes
+.claude
+node_modules
+dist
+*.tsbuildinfo
+src/generated
+storage
+test
+coverage
+*.log
+
+# Secrets et configuration locale : jamais dans l'image.
+.env
+.env.*
+!.env.example
+
+Dockerfile
+.dockerignore
+README.md
+AGENTS.md
+CLAUDE.md

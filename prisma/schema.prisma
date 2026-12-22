@@ -1,0 +1,390 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Compte utilisateur. Toutes les données métier seront cloisonnées par `userId`.
+model User {
+  id           String @id @default(uuid()) @db.Uuid
+  /// Toujours en minuscules (normalisé à l'inscription).
+  email        String @unique
+  passwordHash String @map("password_hash")
+
+  // Réglages
+  firstName       String? @map("first_name")
+  /// Seuil d'alerte de solde, en unité entière de la devise (jamais de décimal flottant).
+  alertThreshold  Int?    @map("alert_threshold")
+  /// Identifiant (généré côté téléphone) du portefeuille par défaut.
+  defaultWalletId String? @map("default_wallet_id")
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  backups Backup[]
+
+  // Tables métier synchronisées
+  ops          Op[]
+  budgets      Budget[]
+  categories   Category[]
+  invoices     Invoice[]
+  wallets      Wallet[]
+  transfers    Transfer[]
+  loans        Loan[]
+  loanPayments LoanPayment[]
+  goals        Goal[]
+  goalMoves    GoalMove[]
+  inbox        Inbox[]
+  meta         Meta[]
+  syncState    SyncState?
+
+  @@map("users")
+}
+
+/// Refresh tokens en rotation (stockés hachés). Voir `PrismaRefreshTokenStore`.
+/// Pas de clé étrangère vers `users` : le contrat de stockage de
+/// `@nestjs/authentication` manipule `userId` comme une chaîne opaque.
+/// À la suppression d'un compte, supprimer ses jetons explicitement.
+model RefreshToken {
+  /// SHA-256 du jeton : le jeton en clair n'est jamais stocké.
+  id              String    @id
+  /// Toutes les rotations d'une même connexion partagent la même famille.
+  familyId        String    @map("family_id")
+  userId          String    @map("user_id")
+  createdAt       DateTime  @map("created_at") @db.Timestamptz(3)
+  expiresAt       DateTime  @map("expires_at") @db.Timestamptz(3)
+  familyExpiresAt DateTime  @map("family_expires_at") @db.Timestamptz(3)
+  usedAt          DateTime? @map("used_at") @db.Timestamptz(3)
+  claims          Json?
+
+  @@index([familyId])
+  @@index([userId])
+  @@index([familyExpiresAt])
+  @@map("refresh_tokens")
+}
+
+/// Familles révoquées (déconnexion, ou réutilisation d'un jeton déjà consommé).
+model RevokedRefreshTokenFamily {
+  familyId  String   @id @map("family_id")
+  revokedAt DateTime @map("revoked_at") @db.Timestamptz(3)
+
+  @@map("revoked_refresh_token_families")
+}
+
+/// Sauvegarde complète envoyée par l'app. Le fichier est chiffré côté
+/// téléphone : le serveur stocke des octets qu'il ne sait pas lire.
+model Backup {
+  id         String   @id @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  /// Clé du fichier dans le stockage (disque local ou S3).
+  storageKey String   @unique @map("storage_key")
+  /// Taille en octets.
+  size       Int
+  /// Nom de l'appareil, tel que l'app l'a envoyé (facultatif).
+  deviceName String?  @map("device_name")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("backups")
+}
+
+// ─── Tables métier synchronisées avec le téléphone ─────────────────────────
+// Miroir des tables SQLite de l'app : mêmes noms de tables et de colonnes.
+// Ajouts pour la synchronisation : `updatedAt` (horloge du téléphone ; la
+// dernière modification gagne), `deletedAt` (suppression logique), et côté
+// serveur seulement `userId` et `rev` (le curseur de /sync/pull).
+// Clé primaire (userId, id) : les identifiants viennent du téléphone et ne
+// sont uniques que pour un utilisateur. Pour budgets et categories, dont la
+// clé SQLite est composée, `id` vaut « space:category » ou « space:name ».
+// Sur le fil, les dates sont des millisecondes depuis epoch et les booléens
+// 0/1, comme dans SQLite ; en base, ce sont des timestamptz et des booléens.
+// Pas de clé étrangère entre tables métier : le téléphone est la source de
+// vérité et envoie ses lignes dans n'importe quel ordre.
+
+/// Compteur de révisions d'un utilisateur. Chaque ligne écrite par /sync/push
+/// reçoit la révision suivante ; verrouiller cette ligne sérialise ses envois.
+model SyncState {
+  userId String @id @map("user_id") @db.Uuid
+  rev    BigInt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("sync_states")
+}
+
+/// Opérations : dépenses et revenus.
+model Op {
+  userId String @map("user_id") @db.Uuid
+  id     String
+  rev    BigInt
+
+  /// perso | pro
+  space    String
+  /// false = dépense, true = revenu
+  income   Boolean
+  /// Francs CFA, entier positif
+  amount   BigInt
+  category String?
+  label    String?
+  date     DateTime @db.Timestamptz(3)
+  /// manuel | auto | assistant | facture | transfert | démo
+  source   String?
+  /// id de wallets
+  wallet   String?
+
+  updatedAt DateTime  @map("updated_at") @db.Timestamptz(3)
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, id])
+  @@index([userId, rev])
+  @@map("ops")
+}
+
+/// Plafond mensuel par catégorie de dépense. Clé du téléphone : (space, category).
+model Budget {
+  userId String @map("user_id") @db.Uuid
+  id     String
+  rev    BigInt
+
+  space    String
+  category String
+  cap      BigInt
+
+  updatedAt DateTime  @map("updated_at") @db.Timestamptz(3)
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, id])
+  @@index([userId, rev])
+  @@map("budgets")
+}
+
+/// Catégories de dépense créées par l'utilisateur. Clé du téléphone : (space, name).
+model Category {
+  userId String @map("user_id") @db.Uuid
+  id     String
+  rev    BigInt
+
+  space String
+  name  String
+
+  updatedAt DateTime  @map("updated_at") @db.Timestamptz(3)
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, id])
+  @@index([userId, rev])
+  @@map("categories")
+}
+
+/// Factures (compta pro).
+model Invoice {
+  userId String @map("user_id") @db.Uuid
+  id     String
+  rev    BigInt
+
+  number String?
+  client String?
+  title  String?
+  amount BigInt
+  issued DateTime? @db.Timestamptz(3)
+  due    DateTime? @db.Timestamptz(3)
+  /// null = impayée
+  paidOn DateTime? @map("paid_on") @db.Timestamptz(3)
+
+  updatedAt DateTime  @map("updated_at") @db.Timestamptz(3)
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, id])
+  @@index([userId, rev])
+  @@map("invoices")
+}
+
+/// Portefeuilles.
+model Wallet {
+  userId String @map("user_id") @db.Uuid
+  id     String
+  rev    BigInt
+
+  name    String
+  /// mobile | bank | cash
+  kind    String?
+  /// Solde de départ, peut être négatif
+  opening BigInt
+
+  updatedAt DateTime  @map("updated_at") @db.Timestamptz(3)
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, id])
+  @@index([userId, rev])
+  @@map("wallets")
+}
+
+/// Transferts entre portefeuilles.
+model Transfer {
+  userId String @map("user_id") @db.Uuid
+  id     String
+  rev    BigInt
+
+  /// id de wallets
+  src    String
+  /// id de wallets
+  dst    String
+  amount BigInt
+  date   DateTime @db.Timestamptz(3)
+  /// id de l'opération de frais dans ops
+  feeOp  String?  @map("fee_op")
+
+  updatedAt DateTime  @map("updated_at") @db.Timestamptz(3)
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, id])
+  @@index([userId, rev])
+  @@map("transfers")
+}
+
+/// Prêts accordés ou reçus.
+model Loan {
+  userId String @map("user_id") @db.Uuid
+  id     String
+  rev    BigInt
+
+  /// true = prêté, false = emprunté
+  given  Boolean
+  person String?
+  amount BigInt
+  date   DateTime  @db.Timestamptz(3)
+  due    DateTime? @db.Timestamptz(3)
+  note   String?
+  wallet String?
+
+  updatedAt DateTime  @map("updated_at") @db.Timestamptz(3)
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, id])
+  @@index([userId, rev])
+  @@map("loans")
+}
+
+/// Remboursements de prêts.
+model LoanPayment {
+  userId String @map("user_id") @db.Uuid
+  id     String
+  rev    BigInt
+
+  /// id de loans
+  loan   String
+  amount BigInt
+  date   DateTime @db.Timestamptz(3)
+  wallet String?
+
+  updatedAt DateTime  @map("updated_at") @db.Timestamptz(3)
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, id])
+  @@index([userId, rev])
+  @@map("loan_payments")
+}
+
+/// Objectifs d'épargne.
+model Goal {
+  userId String @map("user_id") @db.Uuid
+  id     String
+  rev    BigInt
+
+  name     String
+  /// 0 = sans cible
+  target   BigInt
+  deadline DateTime? @db.Timestamptz(3)
+
+  updatedAt DateTime  @map("updated_at") @db.Timestamptz(3)
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, id])
+  @@index([userId, rev])
+  @@map("goals")
+}
+
+/// Mouvements d'épargne.
+model GoalMove {
+  userId String @map("user_id") @db.Uuid
+  id     String
+  rev    BigInt
+
+  /// id de goals
+  goal   String
+  /// Positif = versement, négatif = retrait
+  amount BigInt
+  date   DateTime @db.Timestamptz(3)
+  wallet String?
+
+  updatedAt DateTime  @map("updated_at") @db.Timestamptz(3)
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, id])
+  @@index([userId, rev])
+  @@map("goal_moves")
+}
+
+/// Notifications d'argent en attente de confirmation (texte brut des SMS et notifications).
+model Inbox {
+  userId String @map("user_id") @db.Uuid
+  id     String
+  rev    BigInt
+
+  source String?
+  title  String?
+  text   String?
+  time   DateTime? @db.Timestamptz(3)
+
+  updatedAt DateTime  @map("updated_at") @db.Timestamptz(3)
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, id])
+  @@index([userId, rev])
+  @@map("inbox")
+}
+
+/// Réglages clé / valeur. Clé du téléphone : k (reprise dans `id`).
+model Meta {
+  userId String @map("user_id") @db.Uuid
+  id     String
+  rev    BigInt
+
+  k String
+  v String?
+
+  updatedAt DateTime  @map("updated_at") @db.Timestamptz(3)
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, id])
+  @@index([userId, rev])
+  @@map("meta")
+}
