@@ -1,6 +1,11 @@
 generator client {
   provider = "prisma-client"
   output   = "../src/generated/prisma"
+  // Fixés ici plutôt que déduits de tsconfig.json : le client généré est le
+  // même partout, y compris là où tsconfig.json n'est pas encore présent
+  // (première couche du Dockerfile).
+  moduleFormat        = "esm"
+  importFileExtension = "js"
 }
 
 datasource db {
